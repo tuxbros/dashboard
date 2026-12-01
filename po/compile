@@ -1,0 +1,165 @@
+#!/usr/bin/python3
+# Compile po/*.po into locale/<lang>/LC_MESSAGES/dashboard.mo
+#
+# Uses msgfmt when it is on PATH, otherwise a tiny built-in writer so
+# translations still work on a machine without the gettext tools.
+#
+# Copyright (c) 2026 Gymbor & Tux Boss
+# SPDX-License-Identifier: MIT
+
+import argparse
+import ast
+import os
+import shutil
+import struct
+import subprocess
+import sys
+
+DOMAIN = "dashboard"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PO_DIR = os.path.join(ROOT, "po")
+
+
+def unquote(piece):
+    """Decode a gettext "..." string (C-style escapes)."""
+    piece = piece.strip()
+    if not piece:
+        return ""
+    return ast.literal_eval(piece)
+
+
+def parse_po(path):
+    """Return a list of (msgid, msgstr) from a simple gettext .po file."""
+    entries = []
+    msgid = None
+    msgstr = None
+    fuzzy = False
+    obsolete = False
+    state = None
+
+    def flush():
+        nonlocal msgid, msgstr, fuzzy, obsolete, state
+        if msgid is not None and msgstr is not None and not fuzzy and not obsolete:
+            entries.append((msgid, msgstr))
+        msgid = None
+        msgstr = None
+        fuzzy = False
+        obsolete = False
+        state = None
+
+    with open(path, encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line:
+                flush()
+                continue
+            if line.startswith("#~"):
+                obsolete = True
+                continue
+            if line.startswith("#,"):
+                if "fuzzy" in line:
+                    fuzzy = True
+                continue
+            if line.startswith("#"):
+                continue
+            if line.startswith("msgid "):
+                if msgid is not None and state == "msgstr":
+                    flush()
+                msgid = unquote(line[len("msgid "):])
+                state = "msgid"
+                msgstr = None
+                continue
+            if line.startswith("msgstr "):
+                msgstr = unquote(line[len("msgstr "):])
+                state = "msgstr"
+                continue
+            if line.startswith('"') and state == "msgid":
+                msgid = (msgid or "") + unquote(line)
+                continue
+            if line.startswith('"') and state == "msgstr":
+                msgstr = (msgstr or "") + unquote(line)
+                continue
+        flush()
+    return entries
+
+
+def write_mo(entries, path):
+    items = [(mid.encode("utf-8"), mstr.encode("utf-8")) for mid, mstr in entries]
+    items.sort(key=lambda x: x[0])
+    n = len(items)
+    orig_off = 28
+    trans_off = 28 + 8 * n
+    strings_off = 28 + 16 * n
+
+    origs = [m + b"\0" for m, _ in items]
+    transs = [t + b"\0" for _, t in items]
+
+    offset = strings_off
+    orig_index = []
+    packed_orig = b""
+    for s in origs:
+        orig_index.append((len(s) - 1, offset))
+        packed_orig += s
+        offset += len(s)
+    trans_index = []
+    packed_trans = b""
+    for s in transs:
+        trans_index.append((len(s) - 1, offset))
+        packed_trans += s
+        offset += len(s)
+
+    out = struct.pack("<Iiiiiii", 0x950412de, 0, n, orig_off, trans_off, 0, 0)
+    for length, off in orig_index:
+        out += struct.pack("<II", length, off)
+    for length, off in trans_index:
+        out += struct.pack("<II", length, off)
+    out += packed_orig + packed_trans
+
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(out)
+    os.replace(tmp, path)
+
+
+def compile_one(po_path, mo_path):
+    os.makedirs(os.path.dirname(mo_path), exist_ok=True)
+    msgfmt = shutil.which("msgfmt")
+    if msgfmt:
+        r = subprocess.run(
+            [msgfmt, "-o", mo_path, po_path],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if r.returncode == 0 and os.path.isfile(mo_path):
+            return "msgfmt"
+        sys.stderr.write("msgfmt failed, using the built-in writer\n")
+    write_mo(parse_po(po_path), mo_path)
+    return "builtin"
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Compile translations for Dashboard.")
+    parser.add_argument("--destdir", default=os.path.join(ROOT, "locale"),
+                        help="locale directory (default: <project>/locale)")
+    args = parser.parse_args()
+    if not os.path.isdir(PO_DIR):
+        print("no po/ directory, skipping")
+        return 0
+    found = 0
+    for name in sorted(os.listdir(PO_DIR)):
+        if not name.endswith(".po"):
+            continue
+        lang = name[:-3]
+        po_path = os.path.join(PO_DIR, name)
+        mo_path = os.path.join(args.destdir, lang, "LC_MESSAGES", DOMAIN + ".mo")
+        how = compile_one(po_path, mo_path)
+        print("compiled {lang} ({how}) -> {path}".format(
+            lang=lang, how=how, path=mo_path))
+        found += 1
+    if not found:
+        print("no .po files, skipping")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

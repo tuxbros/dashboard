@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=Dashboard
+Name[sk]=Prehľad
+GenericName=System monitor
+GenericName[sk]=Sledovanie systému
+Comment=Live CPU, RAM and temperature
+Comment[sk]=Živé CPU, RAM a teplota
+Exec=dashboard
+Icon=dashboard
+Terminal=false
+Categories=Utility;System;Monitor;GTK;
+Keywords=cpu;ram;temperature;dashboard;system;
+Keywords[sk]=cpu;ram;teplota;prehľad;systém;
+StartupNotify=true
+StartupWMClass=dashboard

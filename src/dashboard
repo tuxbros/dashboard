@@ -1,0 +1,772 @@
+#!/usr/bin/python3
+# Dashboard — a small live system dashboard.
+#
+# Copyright (c) 2026 Gymbor & Tux Boss
+# SPDX-License-Identifier: MIT
+
+"""Dashboard — Reckon-style GTK3 app (Light / Dark / Autumn / Winter).
+
+Shows live CPU usage, RAM usage and CPU temperature. Settings:
+$XDG_CONFIG_HOME/org.dalibor.Dashboard/settings.json  (default ~/.config/...)
+"""
+
+import argparse
+import gettext
+import json
+import locale
+import os
+import sys
+import time
+
+VERSION = "1.0.2"
+APP_ID = "org.dalibor.Dashboard"
+APP_NAME = "Dashboard"
+SLUG = "dashboard"
+DOMAIN = "dashboard"
+AUTHOR = "Gymbor & Tux Boss"
+REFRESH_MS = 2000
+
+USAGE = (
+    "Usage: {slug} [--help|--version]\n"
+    "Small live dashboard for CPU, RAM and temperature.\n"
+    "Settings: $XDG_CONFIG_HOME/{app_id}/settings.json".format(
+        slug=SLUG, app_id=APP_ID)
+)
+
+
+if sys.argv[1:] == ["-h"] or sys.argv[1:] == ["--help"]:
+    # Early help, before GTK, so --help works on a machine without a display.
+    print(USAGE)
+    sys.exit(0)
+if sys.argv[1:] == ["-v"] or sys.argv[1:] == ["--version"]:
+    print(SLUG + " " + VERSION)
+    sys.exit(0)
+
+sys.dont_write_bytecode = True
+
+
+# ----------------------------------------------------------------- metrics ---
+# Read /proc and /sys directly so the app needs no extra packages. psutil is
+# used for temperature only when it is already installed and sysfs has none.
+
+SYS_CLASS = "/sys/class"
+PROC_STAT = "/proc/stat"
+PROC_MEMINFO = "/proc/meminfo"
+
+CPU_HWMON_NAMES = {
+    "coretemp", "k10temp", "zenpower", "k8temp", "via686a",
+    "acpitz", "acpi", "cpu_thermal", "cpu-thermal", "soc_thermal",
+    "cpu0_thermal", "atk0110", "xeon_id", "raspberrypi",
+}
+CPU_LABEL_HINTS = ("tctl", "tdie", "package", "pkg id", "pkg", "cpu")
+CORE_LABEL_HINTS = ("core",)
+ZONE_HINTS = ("x86_pkg", "cpu", "soc", "acpitz", "k10", "coretemp", "pkg")
+
+
+def _read_int_file(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return int(f.read().strip().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _read_text_file(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def read_cpu_times(stat_path=PROC_STAT):
+    """Return (total, idle) jiffies from /proc/stat, or None."""
+    try:
+        with open(stat_path, encoding="utf-8") as f:
+            line = f.readline()
+    except OSError:
+        return None
+    parts = line.split()
+    if not parts or parts[0] != "cpu":
+        return None
+    try:
+        nums = [int(x) for x in parts[1:]]
+    except ValueError:
+        return None
+    if len(nums) < 4:
+        return None
+    total = sum(nums)
+    idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+    return total, idle
+
+
+def cpu_percent_from(prev, curr):
+    """Usage percent between two read_cpu_times() samples, or None."""
+    if not prev or not curr:
+        return None
+    total = curr[0] - prev[0]
+    idle = curr[1] - prev[1]
+    if total <= 0:
+        return None
+    return max(0.0, min(100.0, (1.0 - idle / total) * 100.0))
+
+
+class CpuSampler:
+    def __init__(self, stat_path=PROC_STAT):
+        self.stat_path = stat_path
+        self.prev = read_cpu_times(stat_path)
+
+    def percent(self):
+        curr = read_cpu_times(self.stat_path)
+        value = cpu_percent_from(self.prev, curr)
+        self.prev = curr
+        return value
+
+
+def read_ram(meminfo_path=PROC_MEMINFO):
+    """Return (percent, used_bytes, total_bytes), or None."""
+    info = {}
+    try:
+        with open(meminfo_path, encoding="utf-8") as f:
+            for line in f:
+                if ":" not in line:
+                    continue
+                key, rest = line.split(":", 1)
+                bits = rest.strip().split()
+                if not bits:
+                    continue
+                try:
+                    info[key] = int(bits[0])
+                except ValueError:
+                    continue
+    except OSError:
+        return None
+    total_kb = info.get("MemTotal")
+    if not total_kb:
+        return None
+    avail_kb = info.get("MemAvailable", info.get("MemFree"))
+    if avail_kb is None:
+        return None
+    used_kb = max(0, total_kb - avail_kb)
+    total = total_kb * 1024
+    used = used_kb * 1024
+    return used / total * 100.0, used, total
+
+
+def milli_to_celsius(raw):
+    """Convert a sysfs temp reading to °C, or None if it looks bogus."""
+    try:
+        raw = int(raw)
+    except (TypeError, ValueError):
+        return None
+    # Most hwmon/thermal files are millidegrees. A few already use degrees.
+    celsius = raw / 1000.0 if raw > 1000 else float(raw)
+    if 1.0 <= celsius <= 150.0:
+        return celsius
+    return None
+
+
+def _score_temp(name, label):
+    name = (name or "").lower()
+    label = (label or "").lower()
+    score = 0
+    if name in CPU_HWMON_NAMES:
+        score += 20
+    if any(h in label for h in CPU_LABEL_HINTS[:4]):  # tctl, tdie, package, pkg id
+        score += 16
+    elif any(h in label for h in CPU_LABEL_HINTS[4:]):  # pkg, cpu
+        score += 12
+    elif any(h in label for h in CORE_LABEL_HINTS):
+        score += 6
+    if any(h in name for h in ZONE_HINTS):
+        score += 14
+    return score
+
+
+def iter_sysfs_temps(sys_class=SYS_CLASS):
+    """Yield (score, celsius, source) from hwmon and thermal_zone."""
+    hwmon_root = os.path.join(sys_class, "hwmon")
+    try:
+        hwmon_names = os.listdir(hwmon_root)
+    except OSError:
+        hwmon_names = []
+    for entry in sorted(hwmon_names):
+        folder = os.path.join(hwmon_root, entry)
+        chip = _read_text_file(os.path.join(folder, "name")) or entry
+        try:
+            files = os.listdir(folder)
+        except OSError:
+            continue
+        for fname in sorted(files):
+            if not (fname.startswith("temp") and fname.endswith("_input")):
+                continue
+            prefix = fname[:-6]  # "temp1_input" -> "temp1"
+            raw = _read_int_file(os.path.join(folder, fname))
+            celsius = milli_to_celsius(raw)
+            if celsius is None:
+                continue
+            label = _read_text_file(os.path.join(folder, prefix + "_label")) or ""
+            source = chip + ((" " + label) if label else "")
+            yield _score_temp(chip, label), celsius, source
+
+    thermal_root = os.path.join(sys_class, "thermal")
+    try:
+        zone_names = os.listdir(thermal_root)
+    except OSError:
+        zone_names = []
+    for entry in sorted(zone_names):
+        if not entry.startswith("thermal_zone"):
+            continue
+        folder = os.path.join(thermal_root, entry)
+        ztype = _read_text_file(os.path.join(folder, "type")) or entry
+        raw = _read_int_file(os.path.join(folder, "temp"))
+        celsius = milli_to_celsius(raw)
+        if celsius is None:
+            continue
+        yield _score_temp(ztype, ztype), celsius, ztype
+
+
+def read_temp_psutil():
+    """Best CPU-like reading from psutil, or None if missing/unavailable."""
+    try:
+        import psutil
+    except ImportError:
+        return None
+    try:
+        sensors = psutil.sensors_temperatures() or {}
+    except Exception:
+        return None
+    best = None
+    for name, entries in sensors.items():
+        for entry in entries:
+            label = getattr(entry, "label", "") or ""
+            current = getattr(entry, "current", None)
+            if current is None:
+                continue
+            celsius = milli_to_celsius(current * 1000 if current <= 150 else current)
+            if celsius is None:
+                # psutil already returns degrees
+                try:
+                    celsius = float(current)
+                except (TypeError, ValueError):
+                    continue
+                if not (1.0 <= celsius <= 150.0):
+                    continue
+            score = _score_temp(name, label)
+            source = name + ((" " + label) if label else "")
+            item = (score, celsius, source)
+            if best is None or item > best:
+                best = item
+    return best
+
+
+def read_cpu_temp(sys_class=SYS_CLASS):
+    """Return (celsius, source) for the best CPU sensor, or None."""
+    best = None
+    for item in iter_sysfs_temps(sys_class):
+        if best is None or item > best:
+            best = item
+    if best is None or best[0] <= 0:
+        ps = read_temp_psutil()
+        if ps is not None and ps[0] > 0:
+            best = ps
+    if best is None or best[0] <= 0:
+        return None
+    return best[1], best[2]
+
+
+def format_percent(value):
+    if value is None:
+        return "—"
+    return "%d %%" % int(round(value))
+
+
+def format_bytes(n):
+    gb = n / (1024 ** 3)
+    if gb < 10:
+        return "%.1f GB" % gb
+    return "%.0f GB" % gb
+
+
+def format_temp(celsius):
+    if celsius is None:
+        return "—"
+    return "%.0f °C" % celsius
+
+
+def snapshot_stats(sampler, sys_class=SYS_CLASS, meminfo_path=PROC_MEMINFO):
+    """One refresh of all three metrics."""
+    cpu = sampler.percent()
+    ram = read_ram(meminfo_path)
+    temp = read_cpu_temp(sys_class)
+    return {
+        "cpu": cpu,
+        "ram_percent": None if ram is None else ram[0],
+        "ram_used": None if ram is None else ram[1],
+        "ram_total": None if ram is None else ram[2],
+        "temp": None if temp is None else temp[0],
+        "temp_source": None if temp is None else temp[1],
+    }
+
+
+def print_stats():
+    sampler = CpuSampler()
+    time.sleep(0.2)
+    data = snapshot_stats(sampler)
+    cpu = data["cpu"]
+    ram_p = data["ram_percent"]
+    print("CPU=" + ("%.1f" % cpu if cpu is not None else "none"))
+    print("RAM_PERCENT=" + ("%.1f" % ram_p if ram_p is not None else "none"))
+    if data["ram_used"] is not None:
+        print("RAM_USED=" + str(data["ram_used"]))
+        print("RAM_TOTAL=" + str(data["ram_total"]))
+    print("TEMP=" + ("%.1f" % data["temp"] if data["temp"] is not None else "none"))
+    if data["temp_source"]:
+        print("TEMP_SOURCE=" + data["temp_source"])
+
+
+if sys.argv[1:] == ["--print-stats"]:
+    print_stats()
+    sys.exit(0)
+
+
+import gi  # noqa: E402
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gtk, Gdk, GLib, Gio  # noqa: E402
+
+
+# ----------------------------------------------------------- i18n / paths ---
+def _languages_from_env():
+    """Language tags from the usual locale environment variables."""
+    langs = []
+    for var in ("LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"):
+        val = os.environ.get(var) or ""
+        if not val:
+            continue
+        for part in val.split(":"):
+            part = part.strip()
+            if not part or part in ("C", "POSIX"):
+                continue
+            base = part.split(".")[0]
+            if base not in langs:
+                langs.append(base)
+            short = base.split("_")[0]
+            if short not in langs:
+                langs.append(short)
+        if langs:
+            break
+    return langs
+
+
+def _find_locale_dir():
+    env = os.environ.get("APP_LOCALE_DIR")
+    if env:
+        return env
+    here = os.path.dirname(os.path.realpath(__file__))
+    # Installed: PREFIX/bin/<slug>  ->  PREFIX/share/locale
+    cand = os.path.normpath(os.path.join(here, "..", "share", "locale"))
+    if os.path.isdir(cand):
+        return cand
+    # Running from the source tree: <root>/src/<slug>  ->  <root>/locale
+    cand = os.path.normpath(os.path.join(here, "..", "locale"))
+    if os.path.isdir(cand):
+        return cand
+    return None
+
+
+def setup_i18n():
+    try:
+        locale.setlocale(locale.LC_ALL, "")
+    except locale.Error:
+        try:
+            locale.setlocale(locale.LC_ALL, "C.UTF-8")
+        except locale.Error:
+            pass
+    locale_dir = _find_locale_dir()
+    langs = _languages_from_env()
+    if locale_dir:
+        gettext.bindtextdomain(DOMAIN, locale_dir)
+        try:
+            locale.bindtextdomain(DOMAIN, locale_dir)
+        except (AttributeError, locale.Error):
+            pass
+    gettext.textdomain(DOMAIN)
+    trans = gettext.translation(
+        DOMAIN, localedir=locale_dir, languages=langs or None, fallback=True)
+    trans.install()
+    return trans.gettext
+
+
+_ = setup_i18n()
+
+
+# --------------------------------------------------------------- settings ---
+DEFAULTS = {"theme": "Dark"}
+
+
+def settings_path():
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, APP_ID, "settings.json")
+
+
+def load_settings():
+    data = dict(DEFAULTS)
+    try:
+        with open(settings_path(), encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict) and raw.get("theme") in THEMES:
+            data["theme"] = raw["theme"]
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        pass
+    return data
+
+
+def save_settings(data):
+    path = settings_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+# ----------------------------------------------------------------- themes ---
+# bg, card, fg, muted, accent, accent text  — same palettes as Bro Daily
+THEMES = {
+    "Light":  ("#f4f5f7", "#ffffff", "#1f2328", "#6e7781", "#2f81f7", "#ffffff"),
+    "Dark":   ("#16181d", "#22252c", "#e6e8eb", "#8b929c", "#7c5cff", "#ffffff"),
+    "Autumn": ("#2a1d16", "#3a281e", "#f6e7d8", "#c7a58a", "#e0742b", "#1b120c"),
+    "Winter": ("#e8f1f8", "#ffffff", "#17324d", "#5e7c96", "#3aa0d8", "#ffffff"),
+}
+
+CSS = """
+window, headerbar, headerbar:backdrop {{
+    background-color: {bg}; color: {fg};
+    background-image: none; box-shadow: none;
+}}
+headerbar {{
+    border-bottom: 1px solid alpha({muted}, 0.28);
+    padding: 4px 6px;
+}}
+headerbar label {{ color: {fg}; }}
+.title {{ font-weight: 700; }}
+button {{
+    background-image: none; background-color: {card}; color: {fg};
+    border-radius: 8px; border: 1px solid alpha({muted}, 0.35);
+    padding: 6px 12px; box-shadow: none; text-shadow: none;
+}}
+button:hover {{ background-color: alpha({accent}, 0.15); }}
+combobox button {{ padding: 4px 8px; }}
+popover, popover.background {{
+    background-color: {card}; color: {fg};
+    border: 1px solid alpha({muted}, 0.35); border-radius: 12px;
+}}
+.dash-label {{
+    font-size: 13px; font-weight: 700; color: {muted};
+    letter-spacing: 0.04em;
+}}
+.dash-value {{ font-size: 26px; font-weight: 700; color: {fg}; }}
+.dash-sub {{ font-size: 12px; color: {muted}; }}
+progressbar trough {{
+    background-color: alpha({muted}, 0.28);
+    background-image: none;
+    border: none; border-radius: 6px; min-height: 8px;
+    padding: 0; box-shadow: none;
+}}
+progressbar progress {{
+    background-color: {accent}; background-image: none;
+    border: none; border-radius: 6px; min-height: 8px;
+    box-shadow: none;
+}}
+"""
+
+
+def set_a11y(widget, name):
+    """Give deskhelp (AT-SPI) and tooltips a stable name."""
+    if name:
+        widget.set_tooltip_text(name)
+        acc = widget.get_accessible()
+        if acc is not None:
+            acc.set_name(name)
+
+
+def find_icon_file():
+    here = os.path.dirname(os.path.realpath(__file__))
+    cand = os.path.normpath(os.path.join(here, "..", "data", SLUG + ".svg"))
+    if os.path.isfile(cand):
+        return cand
+    cand = os.path.normpath(os.path.join(
+        here, "..", "share", "icons", "hicolor", "scalable", "apps", SLUG + ".svg"))
+    if os.path.isfile(cand):
+        return cand
+    return None
+
+
+# ------------------------------------------------------------------- window ---
+class AppWindow(Gtk.Window):
+    def __init__(self):
+        super().__init__(title=_("Dashboard"))
+        GLib.set_prgname(SLUG)
+        GLib.set_application_name(_("Dashboard"))
+        self.set_default_size(400, 320)
+        self.set_size_request(340, 280)
+        self.set_icon_name(SLUG)
+        icon = find_icon_file()
+        if icon:
+            # SVG needs librsvg; skip quietly if this machine cannot read it.
+            try:
+                self.set_icon_from_file(icon)
+            except Exception:
+                pass
+        self.settings = load_settings()
+        self.css = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), self.css,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        header = Gtk.HeaderBar(title=_("Dashboard"))
+        header.set_show_close_button(True)
+        # Close only — keep the title readable next to the theme list.
+        header.set_decoration_layout(":close")
+        self.set_titlebar(header)
+
+        self.theme_box = Gtk.ComboBoxText()
+        for name in THEMES:
+            self.theme_box.append(name, name)
+        self.theme_box.set_valign(Gtk.Align.CENTER)
+        self.theme_box.connect("changed", self.on_theme)
+        set_a11y(self.theme_box, _("Theme"))
+        header.pack_end(self.theme_box)
+
+        menu_btn = Gtk.MenuButton(label="☰")
+        set_a11y(menu_btn, _("Menu"))
+        pop = Gtk.Popover()
+        about_btn = Gtk.Button(label=_("About"), relief=Gtk.ReliefStyle.NONE)
+        about_btn.connect("clicked", self.on_about)
+        set_a11y(about_btn, _("About"))
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin=6)
+        box.pack_start(about_btn, False, False, 0)
+        box.show_all()
+        pop.add(box)
+        menu_btn.set_popover(pop)
+        header.pack_end(menu_btn)
+        self.about_btn = about_btn
+        self.menu_btn = menu_btn
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        root.set_border_width(22)
+        self.add(root)
+
+        self.cpu_row, self.cpu_value, self.cpu_bar, self.cpu_sub = self._make_row(_("CPU"))
+        self.ram_row, self.ram_value, self.ram_bar, self.ram_sub = self._make_row(_("RAM"))
+        self.temp_row, self.temp_value, self.temp_bar, self.temp_sub = self._make_row(
+            _("Temperature"))
+        root.pack_start(self.cpu_row, False, False, 0)
+        root.pack_start(self.ram_row, False, False, 0)
+        root.pack_start(self.temp_row, False, False, 0)
+
+        self.sampler = CpuSampler()
+        self.refresh()
+
+        theme = self.settings.get("theme", "Dark")
+        if theme not in THEMES:
+            theme = "Dark"
+        self.theme_box.set_active_id(theme)
+        # A short first tick gives /proc/stat time to advance for CPU %.
+        self._timer = GLib.timeout_add(200, self._first_tick)
+
+    def _make_row(self, title):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        label = Gtk.Label(label=title, xalign=0)
+        label.get_style_context().add_class("dash-label")
+        value = Gtk.Label(label="…", xalign=1)
+        value.get_style_context().add_class("dash-value")
+        value.set_hexpand(True)
+        value.set_halign(Gtk.Align.END)
+        top.pack_start(label, False, False, 0)
+        top.pack_start(value, True, True, 0)
+        bar = Gtk.ProgressBar()
+        bar.set_fraction(0)
+        bar.set_show_text(False)
+        sub = Gtk.Label(label="", xalign=0)
+        sub.get_style_context().add_class("dash-sub")
+        sub.set_no_show_all(True)
+        box.pack_start(top, False, False, 0)
+        box.pack_start(bar, False, False, 0)
+        box.pack_start(sub, False, False, 0)
+        set_a11y(box, title)
+        return box, value, bar, sub
+
+    def _first_tick(self):
+        self.refresh()
+        self._timer = GLib.timeout_add(REFRESH_MS, self._on_tick)
+        return False
+
+    def _on_tick(self):
+        self.refresh()
+        return True
+
+    def refresh(self):
+        data = snapshot_stats(self.sampler)
+        cpu = data["cpu"]
+        self.cpu_value.set_text(format_percent(cpu))
+        self.cpu_bar.set_fraction(0 if cpu is None else cpu / 100.0)
+        if cpu is None:
+            set_a11y(self.cpu_row, _("CPU not available"))
+        else:
+            set_a11y(self.cpu_row, _("CPU {percent} percent").format(
+                percent=int(round(cpu))))
+
+        ram_p = data["ram_percent"]
+        self.ram_value.set_text(format_percent(ram_p))
+        self.ram_bar.set_fraction(0 if ram_p is None else ram_p / 100.0)
+        if ram_p is None or data["ram_used"] is None:
+            self.ram_sub.hide()
+            set_a11y(self.ram_row, _("RAM not available"))
+        else:
+            used = format_bytes(data["ram_used"])
+            total = format_bytes(data["ram_total"])
+            self.ram_sub.set_text("{used} / {total}".format(used=used, total=total))
+            self.ram_sub.show()
+            set_a11y(self.ram_row, _("RAM {percent} percent, {used} of {total}").format(
+                percent=int(round(ram_p)), used=used, total=total))
+
+        temp = data["temp"]
+        self.temp_value.set_text(format_temp(temp))
+        # 0–100 °C is a simple visual scale, not a hard limit.
+        self.temp_bar.set_fraction(0 if temp is None else max(0.0, min(temp / 100.0, 1.0)))
+        if temp is None:
+            self.temp_sub.set_text(_("Not available"))
+            self.temp_sub.show()
+            set_a11y(self.temp_row, _("Temperature not available"))
+        else:
+            self.temp_sub.hide()
+            set_a11y(self.temp_row, _("Temperature {temp} degrees Celsius").format(
+                temp=int(round(temp))))
+
+    def apply_theme(self, name):
+        bg, card, fg, muted, accent, afg = THEMES[name]
+        self.css.load_from_data(CSS.format(
+            bg=bg, card=card, fg=fg, muted=muted,
+            accent=accent, accent_fg=afg).encode())
+
+    def on_theme(self, combo):
+        name = combo.get_active_id() or "Dark"
+        self.apply_theme(name)
+        if self.settings.get("theme") != name:
+            self.settings["theme"] = name
+            save_settings(self.settings)
+
+    def on_about(self, _button):
+        if self.menu_btn.get_popover():
+            self.menu_btn.get_popover().hide()
+        dlg = Gtk.AboutDialog(
+            transient_for=self, modal=True,
+            program_name=_("Dashboard"), version=VERSION,
+            comments=_("A small live system dashboard."),
+            authors=[AUTHOR],
+            copyright="© {year} {author}".format(year="2026", author=AUTHOR),
+            license_type=Gtk.License.MIT_X11,
+            website="https://github.com/tuxbros/dashboard",
+            website_label="tuxbros/dashboard",
+        )
+        dlg.set_logo_icon_name(SLUG)
+        set_a11y(dlg, _("About"))
+        dlg.run()
+        dlg.destroy()
+
+
+def grab_window(win, path):
+    """Save a PNG of the window (used by --self-test)."""
+    while Gtk.events_pending():
+        Gtk.main_iteration()
+    gdk_win = win.get_window()
+    if gdk_win is None:
+        raise RuntimeError("window is not realized")
+    w, h = gdk_win.get_width(), gdk_win.get_height()
+    pix = Gdk.pixbuf_get_from_window(gdk_win, 0, 0, w, h)
+    if pix is None:
+        raise RuntimeError("could not capture the window")
+    pix.savev(path, "png", [], [])
+
+
+def self_test(screenshot=None):
+    win = AppWindow()
+    win.connect("destroy", Gtk.main_quit)
+    win.show_all()
+
+    def step():
+        print("WINDOW=ok", flush=True)
+        print("CPU=" + win.cpu_value.get_text(), flush=True)
+        print("RAM=" + win.ram_value.get_text(), flush=True)
+        print("TEMP=" + win.temp_value.get_text(), flush=True)
+        if screenshot:
+            try:
+                grab_window(win, screenshot)
+                print("SCREENSHOT=" + screenshot, flush=True)
+            except Exception as exc:
+                print("SCREENSHOT_ERROR=" + str(exc), flush=True)
+                Gtk.main_quit()
+                sys.exit(1)
+        Gtk.main_quit()
+        return False
+
+    # First CPU sample is taken in __init__; wait one refresh so the
+    # percentage can settle, and so the window is fully drawn.
+    GLib.timeout_add(500, step)
+    Gtk.main()
+
+
+class DashboardApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(
+            application_id=APP_ID,
+            flags=Gio.ApplicationFlags.FLAGS_NONE,
+        )
+        self.win = None
+
+    def do_activate(self):
+        if self.win is None:
+            self.win = AppWindow()
+            self.win.set_application(self)
+            self.win.connect("destroy", lambda *_: self.quit())
+            self.win.show_all()
+        else:
+            self.win.present()
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog=SLUG,
+        description=APP_NAME + " — a small live system dashboard.",
+        add_help=False,
+    )
+    parser.add_argument("-h", "--help", action="store_true")
+    parser.add_argument("-v", "--version", action="store_true")
+    parser.add_argument("--print-stats", action="store_true",
+                        help=argparse.SUPPRESS)
+    parser.add_argument("--self-test", action="store_true",
+                        help=argparse.SUPPRESS)
+    parser.add_argument("--screenshot", default=None, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.help:
+        print(USAGE)
+        return
+    if args.version:
+        print(SLUG + " " + VERSION)
+        return
+    if args.print_stats:
+        print_stats()
+        return
+    if args.self_test or args.screenshot:
+        self_test(args.screenshot)
+        return
+    app = DashboardApp()
+    app.run(None)
+
+
+if __name__ == "__main__":
+    main()

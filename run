@@ -1,0 +1,7 @@
+#!/bin/sh
+# Run Dashboard from this source tree (no install needed).
+set -e
+ROOT=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+python3 "$ROOT/po/compile" >/dev/null || true
+export APP_LOCALE_DIR="$ROOT/locale"
+exec python3 "$ROOT/src/dashboard" "$@"
