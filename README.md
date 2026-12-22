@@ -24,6 +24,14 @@ CPU, RAM and temperature at a glance — in a lean window that stays out of the 
       <img src="screenshots/winter.png" alt="BroDash in the Icy Winter theme" width="360"><br>
       <b>Icy Winter</b> · cool and bright
     </td>
+   <td align="center" width="50%">
+      <img src="screenshots/light.png" alt="BroDash in the Light theme" width="360"><br>
+      <b>Dark</b> · teal &amp; purple (default)
+    </td>
+     <td align="center" width="50%">
+      <img src="screenshots/autumn.png" alt="BroDash in the Autumn theme" width="360"><br>
+      <b>Dark</b> · teal &amp; purple (default)
+    </td>
   </tr>
 </table>
 
