@@ -4,7 +4,7 @@
 # Uses msgfmt when it is on PATH, otherwise a tiny built-in writer so
 # translations still work on a machine without the gettext tools.
 #
-# Copyright (c) 2026 Gymbor & Tux Boss
+# Copyright (c) 2026 Tux Bros
 # SPDX-License-Identifier: MIT
 
 import argparse

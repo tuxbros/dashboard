@@ -1,13 +1,13 @@
 #!/usr/bin/python3
-# Dashboard — a small live system dashboard.
+# BroDash — a small live system dashboard.
 #
-# Copyright (c) 2026 Gymbor & Tux Boss
+# Copyright (c) 2026 Tux Bros
 # SPDX-License-Identifier: MIT
 
-"""Dashboard — Reckon-style GTK3 app (Light / Dark / Autumn / Winter).
+"""BroDash — Reckon-style GTK3 app (Light / Dark / Autumn / Winter).
 
 Shows live CPU usage, RAM usage and CPU temperature. Settings:
-$XDG_CONFIG_HOME/org.dalibor.Dashboard/settings.json  (default ~/.config/...)
+$XDG_CONFIG_HOME/io.github.tuxbros.BroDash/settings.json  (default ~/.config/...)
 """
 
 import argparse
@@ -18,12 +18,12 @@ import os
 import sys
 import time
 
-VERSION = "1.0.2"
-APP_ID = "org.dalibor.Dashboard"
-APP_NAME = "Dashboard"
-SLUG = "dashboard"
+VERSION = "1.1.0"
+APP_ID = "io.github.tuxbros.BroDash"
+APP_NAME = "BroDash"
+SLUG = "brodash"
 DOMAIN = "dashboard"
-AUTHOR = "Gymbor & Tux Boss"
+AUTHOR = "Tux Bros"
 REFRESH_MS = 2000
 
 USAGE = (
@@ -463,6 +463,21 @@ popover, popover.background {{
     background-color: {card}; color: {fg};
     border: 1px solid alpha({muted}, 0.35); border-radius: 12px;
 }}
+menu, .menu {{
+    background-color: {card}; color: {fg};
+    background-image: none;
+    border: 1px solid alpha({muted}, 0.35);
+    padding: 4px;
+}}
+menuitem {{
+    background-color: transparent; color: {fg};
+    padding: 6px 12px; border-radius: 6px;
+}}
+menuitem label {{ color: {fg}; }}
+menuitem:hover {{
+    background-color: {accent}; color: {accent_fg};
+}}
+menuitem:hover label {{ color: {accent_fg}; }}
 .dash-label {{
     font-size: 13px; font-weight: 700; color: {muted};
     letter-spacing: 0.04em;
@@ -494,22 +509,23 @@ def set_a11y(widget, name):
 
 def find_icon_file():
     here = os.path.dirname(os.path.realpath(__file__))
-    cand = os.path.normpath(os.path.join(here, "..", "data", SLUG + ".svg"))
-    if os.path.isfile(cand):
-        return cand
-    cand = os.path.normpath(os.path.join(
-        here, "..", "share", "icons", "hicolor", "scalable", "apps", SLUG + ".svg"))
-    if os.path.isfile(cand):
-        return cand
+    for name in (SLUG + ".svg", "dashboard.svg"):
+        for cand in (
+            os.path.join(here, "..", "data", name),
+            os.path.join(here, "..", "share", "icons", "hicolor", "scalable", "apps", name),
+        ):
+            cand = os.path.normpath(cand)
+            if os.path.isfile(cand):
+                return cand
     return None
 
 
 # ------------------------------------------------------------------- window ---
 class AppWindow(Gtk.Window):
     def __init__(self):
-        super().__init__(title=_("Dashboard"))
+        super().__init__(title="BroDash")
         GLib.set_prgname(SLUG)
-        GLib.set_application_name(_("Dashboard"))
+        GLib.set_application_name("BroDash")
         self.set_default_size(400, 320)
         self.set_size_request(340, 280)
         self.set_icon_name(SLUG)
@@ -526,7 +542,7 @@ class AppWindow(Gtk.Window):
             Gdk.Screen.get_default(), self.css,
             Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
-        header = Gtk.HeaderBar(title=_("Dashboard"))
+        header = Gtk.HeaderBar(title="BroDash")
         header.set_show_close_button(True)
         # Close only — keep the title readable next to the theme list.
         header.set_decoration_layout(":close")
@@ -665,7 +681,7 @@ class AppWindow(Gtk.Window):
             self.menu_btn.get_popover().hide()
         dlg = Gtk.AboutDialog(
             transient_for=self, modal=True,
-            program_name=_("Dashboard"), version=VERSION,
+            program_name="BroDash", version=VERSION,
             comments=_("A small live system dashboard."),
             authors=[AUTHOR],
             copyright="© {year} {author}".format(year="2026", author=AUTHOR),

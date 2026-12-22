@@ -1,13 +1,13 @@
 # Slovak translations for Dashboard.
-# Copyright (c) 2026 Gymbor & Tux Boss
+# Copyright (c) 2026 Tux Bros
 # This file is distributed under the same license as Dashboard.
 msgid ""
 msgstr ""
-"Project-Id-Version: dashboard 1.0.2\n"
+"Project-Id-Version: brodash 1.1.0\n"
 "Report-Msgid-Bugs-To: \n"
 "POT-Creation-Date: 2026-11-30 15:50+0100\n"
 "PO-Revision-Date: 2026-11-30 15:50+0100\n"
-"Last-Translator: Gymbor\n"
+"Last-Translator: Tux Bros\n"
 "Language-Team: Slovak\n"
 "Language: sk\n"
 "MIME-Version: 1.0\n"
@@ -16,7 +16,7 @@ msgstr ""
 "Plural-Forms: nplurals=3; plural=((n==1) ? 0 : (n>=2 && n<=4) ? 1 : 2);\n"
 
 msgid "Dashboard"
-msgstr "Prehľad"
+msgstr "BroDash"
 
 msgid "Theme"
 msgstr "Téma"

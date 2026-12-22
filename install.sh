@@ -1,19 +1,23 @@
 #!/bin/sh
-# Install or remove Dashboard under ~/.local (no sudo).
+# Install or remove BroDash under ~/.local (no sudo).
 # Override the destination with PREFIX=/some/path ./install.sh
 #
-# Copyright (c) 2026 Gymbor & Tux Boss
+# Copyright (c) 2026 Tux Bros
 # SPDX-License-Identifier: MIT
 
 set -e
 ROOT=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 PREFIX="${PREFIX:-$HOME/.local}"
-SLUG="dashboard"
+SLUG="brodash"
+LEGACY_SLUG="dashboard"
 DOMAIN="dashboard"
 
 BIN="$PREFIX/bin/$SLUG"
+LEGACY_BIN="$PREFIX/bin/$LEGACY_SLUG"
 DESKTOP="$PREFIX/share/applications/$SLUG.desktop"
+LEGACY_DESKTOP="$PREFIX/share/applications/$LEGACY_SLUG.desktop"
 ICON="$PREFIX/share/icons/hicolor/scalable/apps/$SLUG.svg"
+LEGACY_ICON="$PREFIX/share/icons/hicolor/scalable/apps/$LEGACY_SLUG.svg"
 MO="$PREFIX/share/locale/sk/LC_MESSAGES/$DOMAIN.mo"
 
 install_app() {
@@ -21,9 +25,13 @@ install_app() {
              "$PREFIX/share/applications" \
              "$PREFIX/share/icons/hicolor/scalable/apps"
 
-    install -m755 "$ROOT/src/$SLUG" "$BIN"
-    install -m644 "$ROOT/data/$SLUG.desktop" "$DESKTOP"
-    install -m644 "$ROOT/data/$SLUG.svg" "$ICON"
+    install -m755 "$ROOT/src/$LEGACY_SLUG" "$BIN"
+    ln -sf "$SLUG" "$LEGACY_BIN"
+    rm -f "$LEGACY_DESKTOP"
+    install -m644 "$ROOT/data/$LEGACY_SLUG.desktop" "$DESKTOP"
+    sed -i "s|^Exec=$SLUG$|Exec=$PREFIX/bin/$SLUG|" "$DESKTOP"
+    install -m644 "$ROOT/data/$LEGACY_SLUG.svg" "$ICON"
+    ln -sf "$SLUG.svg" "$LEGACY_ICON"
 
     python3 "$ROOT/po/compile" --destdir "$PREFIX/share/locale"
 
@@ -36,7 +44,7 @@ install_app() {
     fi
 
     echo "Installed $SLUG to $PREFIX"
-    echo "  $BIN"
+    echo "  $BIN (compatibility symlink: $LEGACY_BIN)"
     echo "  $DESKTOP"
     echo "If the menu does not show it yet, log out and back in."
     echo "Open it from the menu, or bind Super+D only if that key is still free:"
@@ -44,7 +52,7 @@ install_app() {
 }
 
 uninstall_app() {
-    rm -f "$BIN" "$DESKTOP" "$ICON" "$MO"
+    rm -f "$BIN" "$LEGACY_BIN" "$DESKTOP" "$LEGACY_DESKTOP" "$ICON" "$LEGACY_ICON" "$MO"
     rmdir "$PREFIX/share/locale/sk/LC_MESSAGES" 2>/dev/null || true
     rmdir "$PREFIX/share/locale/sk" 2>/dev/null || true
     if command -v update-desktop-database >/dev/null 2>&1; then

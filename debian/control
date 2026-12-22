@@ -1,0 +1,17 @@
+Package: brodash
+Version: 1.1.0
+Section: utils
+Priority: optional
+Architecture: all
+Depends: python3, python3-gi, gir1.2-gtk-3.0
+Installed-Size: 0
+Maintainer: Tux Bros <tuxbros@users.noreply.github.com>
+Homepage: https://github.com/tuxbros/dashboard
+Description: small live system monitor for Xfce
+ BroDash displays live CPU usage, RAM usage, and CPU temperature in a
+ compact GTK3 window that refreshes every two seconds. It reads /proc and
+ /sys directly without extra dependencies and includes Light, Dark, Autumn,
+ and Winter themes.
+ .
+ Installs the brodash command together with a dashboard compatibility
+ symlink so existing shortcuts continue to work.
